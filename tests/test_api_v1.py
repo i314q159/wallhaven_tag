@@ -1,5 +1,7 @@
 import unittest
 
+import requests
+
 from api.api_v1 import (
     API_BASE_URL,
     AuthenticationError,
@@ -42,12 +44,50 @@ class FakeSession:
         self.closed = True
 
 
-def make_client(*responses, api_key="test-key"):
+def make_client(*responses, api_key="test-key", **client_kwargs):
     session = FakeSession(responses)
-    return WallhavenAPI(api_key=api_key, session=session), session
+    return (
+        WallhavenAPI(api_key=api_key, session=session, **client_kwargs),
+        session,
+    )
 
 
 class WallhavenAPITests(unittest.TestCase):
+    def test_get_retries_transient_connection_errors(self):
+        client, session = make_client(
+            requests.ConnectionError("SSL EOF"),
+            requests.Timeout("timed out"),
+            FakeResponse({"data": {"id": "94x38z"}}),
+            retries=3,
+            retry_backoff=0,
+        )
+
+        self.assertEqual(client.get_wallpaper("94x38z"), {"id": "94x38z"})
+        self.assertEqual(len(session.calls), 3)
+
+    def test_get_raises_after_retries_exhausted(self):
+        client, session = make_client(
+            requests.ConnectionError("SSL EOF"),
+            requests.ConnectionError("SSL EOF"),
+            retries=2,
+            retry_backoff=0,
+        )
+
+        with self.assertRaises(WallhavenAPIError) as ctx:
+            client.get_wallpaper("94x38z")
+        self.assertIn("after 2 attempt(s)", str(ctx.exception))
+        self.assertEqual(len(session.calls), 2)
+
+    def test_get_does_not_retry_permanent_errors(self):
+        client, session = make_client(
+            requests.exceptions.InvalidURL("bad url"),
+            retry_backoff=0,
+        )
+
+        with self.assertRaises(WallhavenAPIError):
+            client.get_wallpaper("94x38z")
+        self.assertEqual(len(session.calls), 1)
+
     def test_get_wallpaper_sends_api_key_header(self):
         client, session = make_client(
             FakeResponse({"data": {"id": "94x38z"}})

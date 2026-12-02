@@ -41,6 +41,7 @@ with WallhavenAPI(api_key="YOUR_KEY") as wallhaven:
 - 参数使用 Python 风格命名：`top_range` 会转换成官方参数 `topRange`，`None` 参数自动忽略，列表会自动用逗号拼接。
 - `iter_search` / `iter_collection` 会读取 `meta.last_page` 自动翻页；随机搜索会自动复用 `meta.seed`，避免翻页重复。
 - 错误统一抛出 `WallhavenAPIError` 子类：401 → `AuthenticationError`，404 → `NotFoundError`，429 → `RateLimitError`（含 `retry_after`）。
+- 连接失败、超时、SSL EOF 等瞬时网络错误会自动重试（默认 3 次，线性退避），可通过构造参数 `retries` / `retry_backoff` 调整；重试用尽后抛出 `WallhavenAPIError`。
 - 可通过 `proxies` 参数复用项目 `config.toml` 中的代理配置。
 
 ## CLI

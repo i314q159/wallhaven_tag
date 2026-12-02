@@ -32,6 +32,8 @@ import requests
 
 API_BASE_URL = "https://wallhaven.cc/api/v1"
 DEFAULT_TIMEOUT = 30.0
+DEFAULT_RETRIES = 3
+DEFAULT_RETRY_BACKOFF = 1.0
 DEFAULT_USER_AGENT = "wallhaven-tag/0.1.0"
 
 __all__ = [
@@ -144,6 +146,9 @@ class WallhavenAPI:
             ``WALLHAVEN_API_KEY`` environment variable when omitted.
         timeout: Per-request timeout in seconds.
         proxies: Proxy URL or a ``requests`` proxies mapping.
+        retries: Attempts for transient connection/TLS failures on API
+            requests.
+        retry_backoff: Seconds of linear backoff between retries.
         session: Optional pre-configured :class:`requests.Session` (useful for
             tests or shared connection pools).
         base_url: Override the API root, mainly for testing.
@@ -156,12 +161,16 @@ class WallhavenAPI:
         *,
         timeout: float = DEFAULT_TIMEOUT,
         proxies: str | Mapping[str, str] | None = None,
+        retries: int = DEFAULT_RETRIES,
+        retry_backoff: float = DEFAULT_RETRY_BACKOFF,
         session: requests.Session | None = None,
         base_url: str = API_BASE_URL,
         user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
         self.api_key = api_key or os.environ.get("WALLHAVEN_API_KEY")
         self.timeout = timeout
+        self.retries = max(1, retries)
+        self.retry_backoff = retry_backoff
         self.base_url = base_url.rstrip("/")
         self.session = session if session is not None else requests.Session()
 
@@ -223,14 +232,28 @@ class WallhavenAPI:
         params: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url}/{path.lstrip('/')}"
-        try:
-            response = self.session.get(
-                url,
-                params=_clean_params(params) or None,
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            raise WallhavenAPIError(f"Request to {url} failed: {exc}") from exc
+        attempts = self.retries
+        for attempt in range(1, attempts + 1):
+            try:
+                response = self.session.get(
+                    url,
+                    params=_clean_params(params) or None,
+                    timeout=self.timeout,
+                )
+                break
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                # Proxies and TLS tunnels drop connections occasionally; treat
+                # timeouts/SSL EOFs as transient instead of aborting the run.
+                if attempt >= attempts:
+                    raise WallhavenAPIError(
+                        f"Request to {url} failed after {attempts} "
+                        f"attempt(s): {exc}"
+                    ) from exc
+                time.sleep(self.retry_backoff * attempt)
+            except requests.RequestException as exc:
+                # Non-transient failures (bad URL, missing schema, ...) are not
+                # worth retrying.
+                raise WallhavenAPIError(f"Request to {url} failed: {exc}") from exc
 
         self._raise_for_status(response)
 
