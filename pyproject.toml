@@ -5,7 +5,7 @@ description = "Retrieve all links from tags on wallhaven.cc"
 readme = "README.md"
 authors = [{ name = "i314q159", email = "i314q159@outlook.com" }]
 requires-python = ">=3.14"
-dependencies = ["typing-extensions>=4.16.0", "wallhaven>=0.1.0"]
+dependencies = ["requests>=2.32.0"]
 
 [project.scripts]
 wallhaven-tag = "wallhaven_tag:cli"
@@ -13,3 +13,6 @@ wallhaven-tag = "wallhaven_tag:cli"
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = ["wallhaven_tag", "api"]

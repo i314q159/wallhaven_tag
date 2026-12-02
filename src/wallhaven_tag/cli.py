@@ -13,25 +13,23 @@ def cli(argv: list[str] | None = None) -> str:
             raise SystemExit("usage: wallhaven-tag <tag_id>")
     else:
         tag_id = args[1]
-    tag_urls = []
 
     config = utils.load_config()
     key = config["wallhaven"]["key"]
 
-    proxy = utils.get_proxy(config)
-    wallhaven = utils.init(api_key=key, proxy=proxy)
+    # All API access goes through the src/api client. `iter_search`
+    # handles pagination (meta.last_page) for us.
+    with utils.init(api_key=key, proxy=utils.get_proxy(config)) as wallhaven:
+        first_page = wallhaven.search(q=f"id:{tag_id}", page=1)
+        meta = first_page["meta"]
+        tag_name = utils.get_tag_name(meta.get("query"), tag_id)
+        tag_urls = [wallpaper["path"] for wallpaper in first_page["data"]]
 
-    tag_name, tag_last_page, first_page_data = utils.get_current_page(
-        wh=wallhaven, t_id=tag_id, page=1
-    )
-    utils.get_urls(current_page_data=first_page_data, urls=tag_urls)
-
-    if tag_last_page != 1:
-        for current_page in range(2, tag_last_page + 1):  # type: ignore
-            other_page_data = utils.get_current_page(
-                wh=wallhaven, t_id=tag_id, page=current_page
+        if meta["last_page"] > 1:
+            tag_urls.extend(
+                wallpaper["path"]
+                for wallpaper in wallhaven.iter_search(q=f"id:{tag_id}", page=2)
             )
-            utils.get_urls(current_page_data=other_page_data, urls=tag_urls)
 
     file_name = f"{tag_name}_{tag_id}.txt"
     output_dir = utils.project_root() / "output"
