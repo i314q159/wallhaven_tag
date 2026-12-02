@@ -6,7 +6,6 @@ from wallhaven.api import Wallhaven
 from wallhaven.session import handler
 
 __all__ = [
-    "find_config",
     "get_current_page",
     "get_full_url",
     "get_proxy",
@@ -29,10 +28,17 @@ def get_current_page(wh, t_id, page):
     match page:
         case 1:
             last_page = meta.last_page
-            name = meta.query.get("tag")
+            name = get_tag_name(meta.query, t_id)
             return name, last_page, current_page_data
         case _:
             return current_page_data
+
+
+def get_tag_name(query, tag_id):
+    name = query.get("tag") if isinstance(query, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        return f"tag_{tag_id}"
+    return "".join("_" if char in '<>:"/\\|?*' else char for char in name.strip())
 
 
 def get_full_url(wallpaper):
@@ -62,21 +68,11 @@ def init(api_key, proxy):
     return wallhaven_obj
 
 
-def find_config() -> Path:
-    search_roots = (Path(__file__).resolve().parent, Path.cwd().resolve())
-    for root in search_roots:
-        for parent in (root, *root.parents):
-            candidate = parent / "config.toml"
-            if candidate.is_file():
-                return candidate
-    raise FileNotFoundError("config.toml not found in project root")
-
-
 def project_root() -> Path:
-    return find_config().parent
+    return Path(__file__).resolve().parents[2]
 
 
 def load_config(path: str | Path | None = None):
-    config_path = Path(path) if path is not None else find_config()
+    config_path = Path(path) if path is not None else project_root() / "config.toml"
     with open(config_path, "rb") as f:
         return tomllib.load(f)
