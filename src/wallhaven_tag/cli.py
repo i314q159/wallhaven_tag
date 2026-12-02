@@ -18,7 +18,7 @@ def cli(argv: list[str] | None = None) -> str:
     key = config["wallhaven"]["key"]
 
     # All API access goes through the src/api client. `iter_search`
-    # handles pagination (meta.last_page) for us.
+    # handles pagination (meta.last_page) for utils.
     with utils.init(api_key=key, proxy=utils.get_proxy(config)) as wallhaven:
         first_page = wallhaven.search(q=f"id:{tag_id}", page=1)
         meta = first_page["meta"]
