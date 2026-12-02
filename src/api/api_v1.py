@@ -22,6 +22,7 @@ instead of leaking ``requests`` exceptions to the caller.
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -424,12 +425,15 @@ class WallhavenAPI:
         *,
         chunk_size: int = 64 * 1024,
         overwrite: bool = False,
+        retries: int = 3,
+        retry_backoff: float = 1.0,
     ) -> Path:
         """Download ``url`` to ``destination`` and return the written path.
 
         If ``destination`` is an existing directory, the file name from the
         URL is used. Downloads go through the same session (and thus the same
-        proxies) as API requests.
+        proxies) as API requests. Transient network/TLS failures are retried
+        up to ``retries`` attempts with linear backoff.
         """
         destination = Path(destination)
         if destination.is_dir():
@@ -441,20 +445,32 @@ class WallhavenAPI:
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(destination.name + ".part")
-        try:
-            with self.session.get(
-                url, timeout=self.timeout, stream=True
-            ) as response:
-                self._raise_for_status(response)
-                with partial.open("wb") as file:
-                    for chunk in response.iter_content(chunk_size=chunk_size):
-                        if chunk:
-                            file.write(chunk)
-            partial.replace(destination)
-        finally:
-            partial.unlink(missing_ok=True)
+        attempts = max(1, retries)
 
-        return destination
+        for attempt in range(1, attempts + 1):
+            try:
+                with self.session.get(
+                    url, timeout=self.timeout, stream=True
+                ) as response:
+                    self._raise_for_status(response)
+                    with partial.open("wb") as file:
+                        for chunk in response.iter_content(chunk_size=chunk_size):
+                            if chunk:
+                                file.write(chunk)
+                partial.replace(destination)
+                return destination
+            except requests.exceptions.RequestException as exc:
+                partial.unlink(missing_ok=True)
+                if attempt >= attempts:
+                    raise WallhavenAPIError(
+                        f"Download failed after {attempts} attempt(s): "
+                        f"{url} ({exc})"
+                    ) from exc
+                time.sleep(retry_backoff * attempt)
+            finally:
+                partial.unlink(missing_ok=True)
+
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def download_wallpaper(
         self,
@@ -462,6 +478,8 @@ class WallhavenAPI:
         directory: str | Path,
         *,
         overwrite: bool = False,
+        retries: int = 3,
+        retry_backoff: float = 1.0,
     ) -> Path:
         """Download the full-size file of a wallpaper into ``directory``."""
         url = str(wallpaper["path"])
@@ -472,6 +490,8 @@ class WallhavenAPI:
             url,
             Path(directory) / filename,
             overwrite=overwrite,
+            retries=retries,
+            retry_backoff=retry_backoff,
         )
 
 
