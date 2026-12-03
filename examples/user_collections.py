@@ -12,6 +12,7 @@ from api.api_v1 import WallhavenAPI, WallhavenAPIError
 USERNAME = "i314q159"
 COLL_NAME = "wallpaper"
 MAX_WORKERS = 8
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".avif"}
 
 # A requests.Session is not safe to share between threads, so each worker
 # thread gets its own client. Clients are tracked here so they can be closed
@@ -124,6 +125,39 @@ def download_wallpapers(
     return downloaded, skipped, failed
 
 
+def remove_stale_images(
+    output_dir: Path,
+    wallpapers: Iterable[Mapping[str, Any]],
+) -> int:
+    """Delete downloaded images that are no longer in the collection.
+
+    Wallpapers removed from the collection leave their files behind; this
+    prunes them so ``output_dir`` mirrors the collection. Only files whose
+    suffix is in :data:`IMAGE_SUFFIXES` are considered, so unrelated files
+    are left untouched.
+
+    Returns:
+        The number of deleted files.
+    """
+    # Windows file names are case-insensitive, so compare casefolded.
+    keep = {
+        wallpaper["path"].rsplit("/", 1)[-1].casefold()
+        for wallpaper in wallpapers
+    }
+    deleted = 0
+    for entry in output_dir.iterdir():
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        if entry.name.casefold() in keep:
+            continue
+        entry.unlink()
+        deleted += 1
+        print(f"deleted: {entry.name}", flush=True)
+    return deleted
+
+
 def main() -> None:
     config = utils.load_config()
     key = config["wallhaven"]["key"]
@@ -146,8 +180,10 @@ def main() -> None:
         api_key=key,
         proxy=proxy,
     )
+    deleted = remove_stale_images(output_dir, wallpapers)
     print(
-        f"done: {downloaded} downloaded, {skipped} skipped, {failed} failed",
+        f"done: {downloaded} downloaded, {skipped} skipped, {failed} failed, "
+        f"{deleted} deleted",
         flush=True,
     )
 
