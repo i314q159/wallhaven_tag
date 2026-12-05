@@ -1,6 +1,6 @@
 # wallhaven_tag
 
-Wallhaven API v1 的 `requests` 封装，以及按标签导出壁纸链接的 CLI。
+Wallhaven API v1 的 `httpx` 封装，以及按标签导出壁纸链接的 CLI。
 
 ## 安装
 
@@ -35,6 +35,28 @@ with WallhavenAPI(api_key="YOUR_KEY") as wallhaven:
         print(item["id"])
 ```
 
+异步版本接口完全对应，请求方法是协程，`iter_*` 是异步生成器：
+
+```python
+import asyncio
+
+from api.api_v1 import AsyncWallhavenAPI
+
+
+async def main() -> None:
+    async with AsyncWallhavenAPI(api_key="YOUR_KEY") as wallhaven:
+        wallpaper = await wallhaven.get_wallpaper("94x38z")
+        print(wallpaper["path"])
+
+        async for item in wallhaven.iter_search(q="anime", sorting="favorites"):
+            print(item["id"])
+
+
+asyncio.run(main())
+```
+
+`examples/user_collections.py` 使用单个 `AsyncWallhavenAPI` + `asyncio.Semaphore` 并发下载，替代了原来的线程池方案。
+
 说明：
 
 - API key 通过 `X-API-Key` 请求头发送；不传时读取 `WALLHAVEN_API_KEY` 环境变量。
@@ -49,6 +71,19 @@ with WallhavenAPI(api_key="YOUR_KEY") as wallhaven:
 ```sh
 python3 main.py <tag_id>
 aria2c -c -i output/<tag>_<tag_id>.txt
+```
+
+CLI 内部使用 `AsyncWallhavenAPI`。实现拆成两层：
+
+- `async_cli(argv)`：真正的异步实现，可在已有事件循环中 `await`。
+- `cli(argv)`：同步入口（控制台脚本和 `main.py` 使用），内部调用 `asyncio.run(async_cli(argv))`。
+
+```python
+import asyncio
+
+from wallhaven_tag.cli import async_cli
+
+asyncio.run(async_cli(["wallhaven-tag", "42"]))
 ```
 
 ## 测试

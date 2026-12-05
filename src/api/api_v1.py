@@ -1,4 +1,4 @@
-"""Wallhaven API v1 client built on :mod:`requests`.
+"""Wallhaven API v1 client built on :mod:`httpx`.
 
 API reference: https://wallhaven.cc/help/api
 
@@ -16,19 +16,20 @@ Usage::
             print(item["id"])
 
 Errors are raised as :class:`WallhavenAPIError` (or one of its subclasses)
-instead of leaking ``requests`` exceptions to the caller.
+instead of leaking ``httpx`` exceptions to the caller.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import requests
+import httpx
 
 API_BASE_URL = "https://wallhaven.cc/api/v1"
 DEFAULT_TIMEOUT = 30.0
@@ -39,6 +40,7 @@ DEFAULT_USER_AGENT = "wallhaven-tag/0.1.0"
 __all__ = [
     "API_BASE_URL",
     "DEFAULT_TIMEOUT",
+    "AsyncWallhavenAPI",
     "AuthenticationError",
     "NotFoundError",
     "RateLimitError",
@@ -54,7 +56,7 @@ class WallhavenAPIError(Exception):
 
     Attributes:
         status_code: HTTP status code, when the error came from a response.
-        response: The originating :class:`requests.Response`, when available.
+        response: The originating :class:`httpx.Response`, when available.
     """
 
     def __init__(
@@ -62,7 +64,7 @@ class WallhavenAPIError(Exception):
         message: str,
         *,
         status_code: int | None = None,
-        response: requests.Response | None = None,
+        response: httpx.Response | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -91,7 +93,7 @@ class RateLimitError(WallhavenAPIError):
         *,
         retry_after: int | None = None,
         status_code: int | None = None,
-        response: requests.Response | None = None,
+        response: httpx.Response | None = None,
     ) -> None:
         super().__init__(message, status_code=status_code, response=response)
         self.retry_after = retry_after
@@ -111,11 +113,47 @@ def _clean_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     return cleaned
 
 
-def _error_message(response: requests.Response) -> str:
+def _search_params(
+    *,
+    q: str | None = None,
+    categories: str | None = None,
+    purity: str | None = None,
+    sorting: str | None = None,
+    order: str | None = None,
+    top_range: str | None = None,
+    atleast: str | None = None,
+    resolutions: str | None = None,
+    ratios: str | None = None,
+    colors: str | None = None,
+    page: int | None = None,
+    seed: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build the query mapping for ``/search`` (shared by sync and async)."""
+    params: dict[str, Any] = {
+        "q": q,
+        "categories": categories,
+        "purity": purity,
+        "sorting": sorting,
+        "order": order,
+        "topRange": top_range,
+        "atleast": atleast,
+        "resolutions": resolutions,
+        "ratios": ratios,
+        "colors": colors,
+        "page": page,
+        "seed": seed,
+    }
+    # Forward unknown keywords unchanged, so new API parameters keep working.
+    params.update(extra)
+    return params
+
+
+def _error_message(response: httpx.Response) -> str:
     """Extract a useful message from an error response."""
     try:
         payload = response.json()
-    except ValueError:
+    except (ValueError, httpx.ResponseNotRead):
         payload = None
     if isinstance(payload, Mapping):
         for key in ("error", "message"):
@@ -123,10 +161,85 @@ def _error_message(response: requests.Response) -> str:
             if isinstance(value, str) and value.strip():
                 return value.strip()
 
-    text = (response.text or "").strip()
+    try:
+        text = (response.text or "").strip()
+    except httpx.ResponseNotRead:
+        text = ""
     if text:
         return text[:200]
     return f"HTTP {response.status_code}"
+
+
+def _status_error(response: httpx.Response) -> WallhavenAPIError | None:
+    """Map an error response to the matching exception (body must be read)."""
+    status = response.status_code
+    if status < 400:
+        return None
+
+    message = _error_message(response)
+    kwargs = {"status_code": status, "response": response}
+    if status == 401:
+        return AuthenticationError(message, **kwargs)
+    if status == 404:
+        return NotFoundError(message, **kwargs)
+    if status == 429:
+        return RateLimitError(
+            message,
+            retry_after=_parse_retry_after(response.headers.get("Retry-After")),
+            **kwargs,
+        )
+    return WallhavenAPIError(message, **kwargs)
+
+
+def _build_client(
+    timeout: float,
+    proxies: str | Mapping[str, str] | None,
+) -> httpx.Client:
+    """Create the underlying :class:`httpx.Client`.
+
+    ``httpx`` dropped the ``proxies`` mapping in favour of a single ``proxy``
+    or per-scheme ``mounts``; translate both forms here.
+    """
+    kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        # ``requests`` followed redirects by default; keep that behaviour.
+        "follow_redirects": True,
+    }
+    if isinstance(proxies, str):
+        kwargs["proxy"] = proxies
+    elif proxies:
+        mounts: dict[str, httpx.BaseTransport] = {}
+        for scheme, proxy_url in proxies.items():
+            if not proxy_url:
+                continue
+            key = scheme if "://" in scheme else f"{scheme}://"
+            mounts[key] = httpx.HTTPTransport(proxy=proxy_url)
+        if mounts:
+            kwargs["mounts"] = mounts
+    return httpx.Client(**kwargs)
+
+
+def _build_async_client(
+    timeout: float,
+    proxies: str | Mapping[str, str] | None,
+) -> httpx.AsyncClient:
+    """Create the underlying :class:`httpx.AsyncClient` (see `_build_client`)."""
+    kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "follow_redirects": True,
+    }
+    if isinstance(proxies, str):
+        kwargs["proxy"] = proxies
+    elif proxies:
+        mounts: dict[str, httpx.AsyncBaseTransport] = {}
+        for scheme, proxy_url in proxies.items():
+            if not proxy_url:
+                continue
+            key = scheme if "://" in scheme else f"{scheme}://"
+            mounts[key] = httpx.AsyncHTTPTransport(proxy=proxy_url)
+        if mounts:
+            kwargs["mounts"] = mounts
+    return httpx.AsyncClient(**kwargs)
 
 
 def _parse_retry_after(value: str | None) -> int | None:
@@ -145,12 +258,13 @@ class WallhavenAPI:
         api_key: API key from the account settings. Falls back to the
             ``WALLHAVEN_API_KEY`` environment variable when omitted.
         timeout: Per-request timeout in seconds.
-        proxies: Proxy URL or a ``requests`` proxies mapping.
+        proxies: Proxy URL or a ``{scheme: proxy_url}`` mapping.
         retries: Attempts for transient connection/TLS failures on API
             requests.
         retry_backoff: Seconds of linear backoff between retries.
-        session: Optional pre-configured :class:`requests.Session` (useful for
-            tests or shared connection pools).
+        client: Optional pre-configured :class:`httpx.Client` (useful for
+            tests or shared connection pools). When given, ``proxies`` is
+            ignored; ``timeout`` is still applied per request.
         base_url: Override the API root, mainly for testing.
         user_agent: Value for the ``User-Agent`` header.
     """
@@ -163,7 +277,7 @@ class WallhavenAPI:
         proxies: str | Mapping[str, str] | None = None,
         retries: int = DEFAULT_RETRIES,
         retry_backoff: float = DEFAULT_RETRY_BACKOFF,
-        session: requests.Session | None = None,
+        client: httpx.Client | None = None,
         base_url: str = API_BASE_URL,
         user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
@@ -172,23 +286,20 @@ class WallhavenAPI:
         self.retries = max(1, retries)
         self.retry_backoff = retry_backoff
         self.base_url = base_url.rstrip("/")
-        self.session = session if session is not None else requests.Session()
+        self.client = client if client is not None else _build_client(timeout, proxies)
 
-        self.session.headers.setdefault("Accept", "application/json")
+        # ``httpx`` seeds its own defaults (``*/*``, ``python-httpx/x.y``), so
+        # assign rather than ``setdefault`` to actually send these values.
+        self.client.headers["Accept"] = "application/json"
         if user_agent:
-            self.session.headers.setdefault("User-Agent", user_agent)
+            self.client.headers["User-Agent"] = user_agent
         if self.api_key:
-            self.session.headers["X-API-Key"] = self.api_key
-
-        if proxies:
-            if isinstance(proxies, str):
-                proxies = {"http": proxies, "https": proxies}
-            self.session.proxies.update(proxies)
+            self.client.headers["X-API-Key"] = self.api_key
 
     @property
-    def headers(self) -> Any:
+    def headers(self) -> httpx.Headers:
         """Headers sent with every request (includes ``X-API-Key``)."""
-        return self.session.headers
+        return self.client.headers
 
     def __enter__(self) -> WallhavenAPI:
         return self
@@ -197,8 +308,8 @@ class WallhavenAPI:
         self.close()
 
     def close(self) -> None:
-        """Close the underlying HTTP session."""
-        self.session.close()
+        """Close the underlying HTTP client."""
+        self.client.close()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -207,24 +318,20 @@ class WallhavenAPI:
         if not self.api_key:
             raise AuthenticationError(f"An API key is required to {action}.")
 
-    def _raise_for_status(self, response: requests.Response) -> None:
-        status = response.status_code
-        if status < 400:
+    def _raise_for_status(self, response: httpx.Response) -> None:
+        if response.status_code < 400:
             return
 
-        message = _error_message(response)
-        kwargs = {"status_code": status, "response": response}
-        if status == 401:
-            raise AuthenticationError(message, **kwargs)
-        if status == 404:
-            raise NotFoundError(message, **kwargs)
-        if status == 429:
-            raise RateLimitError(
-                message,
-                retry_after=_parse_retry_after(response.headers.get("Retry-After")),
-                **kwargs,
-            )
-        raise WallhavenAPIError(message, **kwargs)
+        # Streamed responses must be read before their body can be inspected.
+        if not response.is_stream_consumed:
+            try:
+                response.read()
+            except httpx.HTTPError:
+                pass
+
+        error = _status_error(response)
+        if error is not None:
+            raise error
 
     def _get(
         self,
@@ -235,13 +342,17 @@ class WallhavenAPI:
         attempts = self.retries
         for attempt in range(1, attempts + 1):
             try:
-                response = self.session.get(
+                response = self.client.get(
                     url,
                     params=_clean_params(params) or None,
                     timeout=self.timeout,
                 )
                 break
-            except (requests.ConnectionError, requests.Timeout) as exc:
+            except (httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+                # Non-transient failures (bad URL, missing schema, ...) are not
+                # worth retrying.
+                raise WallhavenAPIError(f"Request to {url} failed: {exc}") from exc
+            except httpx.TransportError as exc:
                 # Proxies and TLS tunnels drop connections occasionally; treat
                 # timeouts/SSL EOFs as transient instead of aborting the run.
                 if attempt >= attempts:
@@ -250,9 +361,7 @@ class WallhavenAPI:
                         f"attempt(s): {exc}"
                     ) from exc
                 time.sleep(self.retry_backoff * attempt)
-            except requests.RequestException as exc:
-                # Non-transient failures (bad URL, missing schema, ...) are not
-                # worth retrying.
+            except httpx.RequestError as exc:
                 raise WallhavenAPIError(f"Request to {url} failed: {exc}") from exc
 
         self._raise_for_status(response)
@@ -331,23 +440,24 @@ class WallhavenAPI:
         * ``seed``: reuse the ``meta["seed"]`` returned by a random search to
           page through a stable random result set.
         """
-        params = {
-            "q": q,
-            "categories": categories,
-            "purity": purity,
-            "sorting": sorting,
-            "order": order,
-            "topRange": top_range,
-            "atleast": atleast,
-            "resolutions": resolutions,
-            "ratios": ratios,
-            "colors": colors,
-            "page": page,
-            "seed": seed,
-        }
-        # Forward unknown keywords unchanged, so new API parameters keep working.
-        params.update(extra)
-        return self._get("search", params)
+        return self._get(
+            "search",
+            _search_params(
+                q=q,
+                categories=categories,
+                purity=purity,
+                sorting=sorting,
+                order=order,
+                top_range=top_range,
+                atleast=atleast,
+                resolutions=resolutions,
+                ratios=ratios,
+                colors=colors,
+                page=page,
+                seed=seed,
+                **extra,
+            ),
+        )
 
     def iter_search(self, **params: Any) -> Iterator[dict[str, Any]]:
         """Yield every wallpaper matching :meth:`search`, page by page.
@@ -454,7 +564,7 @@ class WallhavenAPI:
         """Download ``url`` to ``destination`` and return the written path.
 
         If ``destination`` is an existing directory, the file name from the
-        URL is used. Downloads go through the same session (and thus the same
+        URL is used. Downloads go through the same client (and thus the same
         proxies) as API requests. Transient network/TLS failures are retried
         up to ``retries`` attempts with linear backoff.
         """
@@ -472,24 +582,29 @@ class WallhavenAPI:
 
         for attempt in range(1, attempts + 1):
             try:
-                with self.session.get(
-                    url, timeout=self.timeout, stream=True
-                ) as response:
+                with self.client.stream("GET", url, timeout=self.timeout) as response:
                     self._raise_for_status(response)
                     with partial.open("wb") as file:
-                        for chunk in response.iter_content(chunk_size=chunk_size):
+                        for chunk in response.iter_bytes(chunk_size=chunk_size):
                             if chunk:
                                 file.write(chunk)
                 partial.replace(destination)
                 return destination
-            except requests.exceptions.RequestException as exc:
-                partial.unlink(missing_ok=True)
+            except (httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+                raise WallhavenAPIError(
+                    f"Download failed: {url} ({exc})"
+                ) from exc
+            except httpx.TransportError as exc:
                 if attempt >= attempts:
                     raise WallhavenAPIError(
                         f"Download failed after {attempts} attempt(s): "
                         f"{url} ({exc})"
                     ) from exc
                 time.sleep(retry_backoff * attempt)
+            except httpx.RequestError as exc:
+                raise WallhavenAPIError(
+                    f"Download failed: {url} ({exc})"
+                ) from exc
             finally:
                 partial.unlink(missing_ok=True)
 
@@ -510,6 +625,348 @@ class WallhavenAPI:
         if not filename:
             filename = f"wallhaven-{wallpaper['id']}"
         return self.download(
+            url,
+            Path(directory) / filename,
+            overwrite=overwrite,
+            retries=retries,
+            retry_backoff=retry_backoff,
+        )
+
+
+class AsyncWallhavenAPI:
+    """Async counterpart of :class:`WallhavenAPI` built on ``httpx.AsyncClient``.
+
+    The interface mirrors :class:`WallhavenAPI`, except that request methods
+    are coroutines and ``iter_search`` / ``iter_collection`` are async
+    generators::
+
+        async with AsyncWallhavenAPI(api_key="...") as wallhaven:
+            async for item in wallhaven.iter_search(q="anime"):
+                print(item["id"])
+
+    Args are the same as :class:`WallhavenAPI`; ``client`` is an
+    :class:`httpx.AsyncClient`.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        proxies: str | Mapping[str, str] | None = None,
+        retries: int = DEFAULT_RETRIES,
+        retry_backoff: float = DEFAULT_RETRY_BACKOFF,
+        client: httpx.AsyncClient | None = None,
+        base_url: str = API_BASE_URL,
+        user_agent: str = DEFAULT_USER_AGENT,
+    ) -> None:
+        self.api_key = api_key or os.environ.get("WALLHAVEN_API_KEY")
+        self.timeout = timeout
+        self.retries = max(1, retries)
+        self.retry_backoff = retry_backoff
+        self.base_url = base_url.rstrip("/")
+        self.client = (
+            client if client is not None else _build_async_client(timeout, proxies)
+        )
+
+        # ``httpx`` seeds its own defaults (``*/*``, ``python-httpx/x.y``), so
+        # assign rather than ``setdefault`` to actually send these values.
+        self.client.headers["Accept"] = "application/json"
+        if user_agent:
+            self.client.headers["User-Agent"] = user_agent
+        if self.api_key:
+            self.client.headers["X-API-Key"] = self.api_key
+
+    @property
+    def headers(self) -> httpx.Headers:
+        """Headers sent with every request (includes ``X-API-Key``)."""
+        return self.client.headers
+
+    async def __aenter__(self) -> AsyncWallhavenAPI:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the underlying async HTTP client."""
+        await self.client.aclose()
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+    def _require_api_key(self, action: str) -> None:
+        if not self.api_key:
+            raise AuthenticationError(f"An API key is required to {action}.")
+
+    async def _raise_for_status(self, response: httpx.Response) -> None:
+        if response.status_code < 400:
+            return
+
+        # Streamed responses must be read before their body can be inspected.
+        if not response.is_stream_consumed:
+            try:
+                await response.aread()
+            except httpx.HTTPError:
+                pass
+
+        error = _status_error(response)
+        if error is not None:
+            raise error
+
+    async def _get(
+        self,
+        path: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        attempts = self.retries
+        for attempt in range(1, attempts + 1):
+            try:
+                response = await self.client.get(
+                    url,
+                    params=_clean_params(params) or None,
+                    timeout=self.timeout,
+                )
+                break
+            except (httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+                raise WallhavenAPIError(f"Request to {url} failed: {exc}") from exc
+            except httpx.TransportError as exc:
+                if attempt >= attempts:
+                    raise WallhavenAPIError(
+                        f"Request to {url} failed after {attempts} "
+                        f"attempt(s): {exc}"
+                    ) from exc
+                await asyncio.sleep(self.retry_backoff * attempt)
+            except httpx.RequestError as exc:
+                raise WallhavenAPIError(f"Request to {url} failed: {exc}") from exc
+
+        await self._raise_for_status(response)
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise WallhavenAPIError(
+                f"Response from {url} is not valid JSON.",
+                status_code=response.status_code,
+                response=response,
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise WallhavenAPIError(
+                f"Unexpected response shape from {url}.",
+                status_code=response.status_code,
+                response=response,
+            )
+        return payload
+
+    # ------------------------------------------------------------------
+    # Wallpapers / tags
+    # ------------------------------------------------------------------
+    async def get_wallpaper(self, wallpaper_id: str) -> dict[str, Any]:
+        """Async version of :meth:`WallhavenAPI.get_wallpaper`."""
+        payload = await self._get(f"w/{quote(str(wallpaper_id), safe='')}")
+        return payload["data"]
+
+    async def get_tag(self, tag_id: int | str) -> dict[str, Any]:
+        """Async version of :meth:`WallhavenAPI.get_tag`."""
+        payload = await self._get(f"tag/{quote(str(tag_id), safe='')}")
+        return payload["data"]
+
+    # ------------------------------------------------------------------
+    # Search / listings
+    # ------------------------------------------------------------------
+    async def search(
+        self,
+        *,
+        q: str | None = None,
+        categories: str | None = None,
+        purity: str | None = None,
+        sorting: str | None = None,
+        order: str | None = None,
+        top_range: str | None = None,
+        atleast: str | None = None,
+        resolutions: str | None = None,
+        ratios: str | None = None,
+        colors: str | None = None,
+        page: int | None = None,
+        seed: str | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Async version of :meth:`WallhavenAPI.search`."""
+        return await self._get(
+            "search",
+            _search_params(
+                q=q,
+                categories=categories,
+                purity=purity,
+                sorting=sorting,
+                order=order,
+                top_range=top_range,
+                atleast=atleast,
+                resolutions=resolutions,
+                ratios=ratios,
+                colors=colors,
+                page=page,
+                seed=seed,
+                **extra,
+            ),
+        )
+
+    async def iter_search(self, **params: Any) -> AsyncIterator[dict[str, Any]]:
+        """Async version of :meth:`WallhavenAPI.iter_search`."""
+        page = int(params.pop("page", 1) or 1)
+        while True:
+            payload = await self.search(page=page, **params)
+            for item in payload.get("data") or []:
+                yield item
+
+            meta = payload.get("meta") or {}
+            last_page = int(meta.get("last_page") or page)
+            if page >= last_page:
+                return
+            page += 1
+            if meta.get("seed") and not params.get("seed"):
+                params["seed"] = meta["seed"]
+
+    # ------------------------------------------------------------------
+    # Settings / collections
+    # ------------------------------------------------------------------
+    async def get_settings(self) -> dict[str, Any]:
+        """Async version of :meth:`WallhavenAPI.get_settings`."""
+        self._require_api_key("read the authenticated user's settings")
+        payload = await self._get("settings")
+        return payload["data"]
+
+    async def get_collections(
+        self, username: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Async version of :meth:`WallhavenAPI.get_collections`."""
+        if username is None:
+            self._require_api_key("list your own collections")
+            payload = await self._get("collections")
+        else:
+            payload = await self._get(
+                f"collections/{quote(str(username), safe='')}"
+            )
+        return payload.get("data") or []
+
+    async def get_collection(
+        self,
+        username: str,
+        collection_id: int | str,
+        *,
+        page: int | None = None,
+        purity: str | None = None,
+    ) -> dict[str, Any]:
+        """Async version of :meth:`WallhavenAPI.get_collection`."""
+        path = (
+            f"collections/{quote(str(username), safe='')}/"
+            f"{quote(str(collection_id), safe='')}"
+        )
+        return await self._get(path, {"page": page, "purity": purity})
+
+    async def iter_collection(
+        self,
+        username: str,
+        collection_id: int | str,
+        *,
+        purity: str | None = None,
+        page: int = 1,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Async version of :meth:`WallhavenAPI.iter_collection`."""
+        current = int(page or 1)
+        while True:
+            payload = await self.get_collection(
+                username,
+                collection_id,
+                page=current,
+                purity=purity,
+            )
+            for item in payload.get("data") or []:
+                yield item
+
+            meta = payload.get("meta") or {}
+            last_page = int(meta.get("last_page") or current)
+            if current >= last_page:
+                return
+            current += 1
+
+    # ------------------------------------------------------------------
+    # Downloads
+    # ------------------------------------------------------------------
+    async def download(
+        self,
+        url: str,
+        destination: str | Path,
+        *,
+        chunk_size: int = 64 * 1024,
+        overwrite: bool = False,
+        retries: int = 3,
+        retry_backoff: float = 1.0,
+    ) -> Path:
+        """Async version of :meth:`WallhavenAPI.download`."""
+        destination = Path(destination)
+        if destination.is_dir():
+            name = url.rstrip("/").rsplit("/", 1)[-1]
+            destination = destination / name
+
+        if destination.exists() and not overwrite:
+            return destination
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(destination.name + ".part")
+        attempts = max(1, retries)
+
+        for attempt in range(1, attempts + 1):
+            try:
+                async with self.client.stream(
+                    "GET", url, timeout=self.timeout
+                ) as response:
+                    await self._raise_for_status(response)
+                    with partial.open("wb") as file:
+                        async for chunk in response.aiter_bytes(
+                            chunk_size=chunk_size
+                        ):
+                            if chunk:
+                                file.write(chunk)
+                partial.replace(destination)
+                return destination
+            except (httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+                raise WallhavenAPIError(
+                    f"Download failed: {url} ({exc})"
+                ) from exc
+            except httpx.TransportError as exc:
+                if attempt >= attempts:
+                    raise WallhavenAPIError(
+                        f"Download failed after {attempts} attempt(s): "
+                        f"{url} ({exc})"
+                    ) from exc
+                await asyncio.sleep(retry_backoff * attempt)
+            except httpx.RequestError as exc:
+                raise WallhavenAPIError(
+                    f"Download failed: {url} ({exc})"
+                ) from exc
+            finally:
+                partial.unlink(missing_ok=True)
+
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def download_wallpaper(
+        self,
+        wallpaper: Mapping[str, Any],
+        directory: str | Path,
+        *,
+        overwrite: bool = False,
+        retries: int = 3,
+        retry_backoff: float = 1.0,
+    ) -> Path:
+        """Async version of :meth:`WallhavenAPI.download_wallpaper`."""
+        url = str(wallpaper["path"])
+        filename = url.rstrip("/").rsplit("/", 1)[-1]
+        if not filename:
+            filename = f"wallhaven-{wallpaper['id']}"
+        return await self.download(
             url,
             Path(directory) / filename,
             overwrite=overwrite,

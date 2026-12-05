@@ -1,12 +1,13 @@
 import tomllib
 from pathlib import Path
 
-from api.api_v1 import WallhavenAPI
+from api.api_v1 import AsyncWallhavenAPI, WallhavenAPI
 
 __all__ = [
     "get_proxy",
     "get_tag_name",
     "init",
+    "init_async",
     "load_config",
     "project_root",
 ]
@@ -27,9 +28,15 @@ def get_proxy(config):
 
 
 def init(api_key, proxy=None):
-    """Create the API client from :mod:`api.api_v1`."""
+    """Create the synchronous API client from :mod:`api.api_v1`."""
     proxies = {"http": proxy, "https": proxy} if proxy else None
     return WallhavenAPI(api_key=api_key, proxies=proxies)
+
+
+def init_async(api_key, proxy=None):
+    """Create the asynchronous API client from :mod:`api.api_v1`."""
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    return AsyncWallhavenAPI(api_key=api_key, proxies=proxies)
 
 
 def project_root() -> Path:
