@@ -9,9 +9,9 @@ import wallhaven_tag.utils as utils
 from api.api_v1 import AsyncWallhavenAPI, WallhavenAPIError
 
 USERNAME = "i314q159"
-COLL_NAME = "wallpaper"
 MAX_WORKERS = 8
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".avif"}
+INVALID_NAME_CHARS = '<>:"/\\|?*'
 
 DownloadResult = tuple[str, WallhavenAPIError | None, bool]
 
@@ -23,6 +23,85 @@ def resolve_output_root(value: str) -> Path:
     path = Path(value.strip()).expanduser()
 
     return path
+
+
+def collection_dir_name(label: str, collection_id: int | str) -> str:
+    """Turn a collection label into a safe directory name."""
+    name = "".join(
+        "_" if char in INVALID_NAME_CHARS else char for char in label.strip()
+    )
+    # Windows rejects trailing dots/spaces in directory names.
+    name = name.rstrip(" .")
+    return name or f"collection_{collection_id}"
+
+
+def parse_selection(raw: str, total: int) -> list[int]:
+    """Parse a 1-based selection like ``1``, ``1,3``, ``2-4`` or ``all``.
+
+    Returns sorted zero-based indices. Raises :class:`ValueError` for invalid
+    or out-of-range input. An empty string selects nothing.
+    """
+    value = raw.strip().lower()
+    if not value:
+        return []
+    if value in {"a", "all", "*"}:
+        return list(range(total))
+
+    chosen: set[int] = set()
+    for part in value.replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_text, _, end_text = part.partition("-")
+            try:
+                start, end = int(start_text), int(end_text)
+            except ValueError:
+                raise ValueError(f"invalid range: {part}") from None
+        else:
+            try:
+                start = end = int(part)
+            except ValueError:
+                raise ValueError(f"invalid number: {part}") from None
+        if not 1 <= start <= total or not 1 <= end <= total:
+            raise ValueError(f"out of range 1-{total}: {part}")
+        low, high = sorted((start, end))
+        chosen.update(range(low - 1, high))
+
+    return sorted(chosen)
+
+
+async def choose_collections(
+    wallhaven: AsyncWallhavenAPI,
+) -> list[Mapping[str, Any]]:
+    """List all collections and let the user pick which ones to download."""
+    collections = await wallhaven.get_collections()
+    if not collections:
+        print("No collections found.")
+        return []
+
+    print("Available collections:")
+    for index, collection in enumerate(collections, start=1):
+        label = collection.get("label") or "(untitled)"
+        count = collection.get("count", "?")
+        print(f"  {index:>3}. {label}  [{collection.get('id')}, {count} wallpapers]")
+
+    while True:
+        try:
+            raw = input(
+                "Select collections to download "
+                "(e.g. 1, 1,3, 2-4 or all; Enter to cancel): "
+            )
+        except EOFError:
+            return []
+        if raw.strip().lower() in {"q", "quit", "exit"}:
+            return []
+        try:
+            indices = parse_selection(raw, len(collections))
+        except ValueError as exc:
+            print(f"Invalid selection: {exc}")
+            continue
+        return [collections[index] for index in indices]
 
 
 async def download_one(
@@ -136,29 +215,57 @@ async def main() -> None:
     proxy = utils.get_proxy(config)
 
     wallhaven_cc = (config.get("output") or {}).get("wallhaven_cc", "")
+    output_root = resolve_output_root(wallhaven_cc)
 
-    output_dir = resolve_output_root(wallhaven_cc) / COLL_NAME
-    output_dir.mkdir(parents=True, exist_ok=True)
-    print(f"output: {output_dir}")
-
+    selections: list[tuple[Mapping[str, Any], list[dict[str, Any]]]] = []
     async with utils.init_async(api_key=key, proxy=proxy) as wallhaven:
-        collections = await wallhaven.get_collections()
-        coll = next(c for c in collections if c["label"] == COLL_NAME)
-        wallpapers = [
-            wallpaper
-            async for wallpaper in wallhaven.iter_collection(USERNAME, coll["id"])
-        ]
+        collections = await choose_collections(wallhaven)
+        if not collections:
+            print("Nothing selected.")
+            return
 
-    downloaded, skipped, failed = await download_wallpapers(
-        wallpapers,
-        output_dir,
-        api_key=key,
-        proxy=proxy,
-    )
-    deleted = remove_stale_images(output_dir, wallpapers)
+        for collection in collections:
+            label = collection.get("label") or "(untitled)"
+            print(f"fetching: {label}")
+            wallpapers = [
+                wallpaper
+                async for wallpaper in wallhaven.iter_collection(
+                    USERNAME, collection["id"]
+                )
+            ]
+            selections.append((collection, wallpapers))
+
+    total_downloaded = 0
+    total_skipped = 0
+    total_failed = 0
+    total_deleted = 0
+
+    for collection, wallpapers in selections:
+        label = collection.get("label") or "(untitled)"
+        output_dir = output_root / collection_dir_name(label, collection["id"])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        print(f"\n== {label} -> {output_dir} ({len(wallpapers)} wallpapers)")
+
+        downloaded, skipped, failed = await download_wallpapers(
+            wallpapers,
+            output_dir,
+            api_key=key,
+            proxy=proxy,
+        )
+        deleted = remove_stale_images(output_dir, wallpapers)
+        total_downloaded += downloaded
+        total_skipped += skipped
+        total_failed += failed
+        total_deleted += deleted
+        print(
+            f"{label}: {downloaded} downloaded, {skipped} skipped, "
+            f"{failed} failed, {deleted} deleted",
+            flush=True,
+        )
+
     print(
-        f"done: {downloaded} downloaded, {skipped} skipped, {failed} failed, "
-        f"{deleted} deleted",
+        f"\ndone: {total_downloaded} downloaded, {total_skipped} skipped, "
+        f"{total_failed} failed, {total_deleted} deleted",
         flush=True,
     )
 
