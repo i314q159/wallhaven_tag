@@ -5,7 +5,9 @@ description = "Retrieve all links from tags on wallhaven.cc"
 readme = "README.md"
 authors = [{ name = "i314q159", email = "i314q159@outlook.com" }]
 requires-python = ">=3.14"
-dependencies = ["requests>=2.32.0"]
+dependencies = [
+    "httpx>=0.29.0",
+]
 
 [project.scripts]
 wallhaven-tag = "wallhaven_tag:cli"
