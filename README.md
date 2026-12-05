@@ -55,7 +55,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`examples/user_collections.py` 会列出账号下的全部收藏，由用户选择要下载的收藏（支持 `1`、`1,3`、`2-4`、`all`），每个收藏下载到独立子目录；使用单个 `AsyncWallhavenAPI` + `asyncio.Semaphore` 并发下载，替代了原来的线程池方案。
+`examples/user_collections.py` 会列出账号下的全部收藏，由用户输入编号选择要下载的收藏（支持 `1`、`1,3`、`2-4`、`all`），每个收藏下载到独立子目录；使用单个 `AsyncWallhavenAPI` + `asyncio.Semaphore` 并发下载，替代了原来的线程池方案。
 
 说明：
 

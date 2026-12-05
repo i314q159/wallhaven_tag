@@ -5,8 +5,8 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-import wallhaven_tag.utils as utils
 from api.api_v1 import AsyncWallhavenAPI, WallhavenAPIError
+from wallhaven_tag import utils
 
 USERNAME = "i314q159"
 MAX_WORKERS = 8
@@ -35,12 +35,18 @@ def collection_dir_name(label: str, collection_id: int | str) -> str:
     return name or f"collection_{collection_id}"
 
 
-def parse_selection(raw: str, total: int) -> list[int]:
-    """Parse a 1-based selection like ``1``, ``1,3``, ``2-4`` or ``all``.
+def _collection_title(
+    collection: Mapping[str, Any],
+    label_width: int,
+) -> str:
+    label = str(collection.get("label") or "(untitled)")
+    count = collection.get("count", "?")
+    unit = "wallpaper" if count == 1 else "wallpapers"
+    return f"{label:<{label_width}}  {count:>3} {unit}  [{collection.get('id')}]"
 
-    Returns sorted zero-based indices. Raises :class:`ValueError` for invalid
-    or out-of-range input. An empty string selects nothing.
-    """
+
+def _parse_selection(raw: str, total: int) -> list[int]:
+    """Parse a 1-based selection like ``1``, ``1,3``, ``2-4`` or ``all``."""
     value = raw.strip().lower()
     if not value:
         return []
@@ -52,39 +58,31 @@ def parse_selection(raw: str, total: int) -> list[int]:
         part = part.strip()
         if not part:
             continue
-        if "-" in part:
-            start_text, _, end_text = part.partition("-")
-            try:
+        try:
+            if "-" in part:
+                start_text, _, end_text = part.partition("-")
                 start, end = int(start_text), int(end_text)
-            except ValueError:
-                raise ValueError(f"invalid range: {part}") from None
-        else:
-            try:
+            else:
                 start = end = int(part)
-            except ValueError:
-                raise ValueError(f"invalid number: {part}") from None
+        except ValueError:
+            raise ValueError(f"invalid value: {part}") from None
         if not 1 <= start <= total or not 1 <= end <= total:
             raise ValueError(f"out of range 1-{total}: {part}")
         low, high = sorted((start, end))
         chosen.update(range(low - 1, high))
-
     return sorted(chosen)
 
 
-async def choose_collections(
-    wallhaven: AsyncWallhavenAPI,
+def _select_collections(
+    collections: list[Mapping[str, Any]],
 ) -> list[Mapping[str, Any]]:
-    """List all collections and let the user pick which ones to download."""
-    collections = await wallhaven.get_collections()
-    if not collections:
-        print("No collections found.")
-        return []
-
+    """Prompt for collections by number, range or ``all``."""
+    label_width = max(
+        len(str(collection.get("label") or "(untitled)")) for collection in collections
+    )
     print("Available collections:")
     for index, collection in enumerate(collections, start=1):
-        label = collection.get("label") or "(untitled)"
-        count = collection.get("count", "?")
-        print(f"  {index:>3}. {label}  [{collection.get('id')}, {count} wallpapers]")
+        print(f"  {index:>3}. {_collection_title(collection, label_width)}")
 
     while True:
         try:
@@ -92,16 +90,29 @@ async def choose_collections(
                 "Select collections to download "
                 "(e.g. 1, 1,3, 2-4 or all; Enter to cancel): "
             )
-        except EOFError:
-            return []
-        if raw.strip().lower() in {"q", "quit", "exit"}:
+        except EOFError, KeyboardInterrupt:
             return []
         try:
-            indices = parse_selection(raw, len(collections))
+            indices = _parse_selection(raw, len(collections))
         except ValueError as exc:
             print(f"Invalid selection: {exc}")
             continue
         return [collections[index] for index in indices]
+
+
+async def choose_collections(
+    wallhaven: AsyncWallhavenAPI,
+) -> list[Mapping[str, Any]]:
+    """List all collections and let the user pick which ones to download.
+
+    Ctrl+C returns an empty selection.
+    """
+    collections = await wallhaven.get_collections()
+    if not collections:
+        print("No collections found.")
+        return []
+
+    return _select_collections(collections)
 
 
 async def download_one(
@@ -120,6 +131,10 @@ async def download_one(
     if (output_dir / file_name).exists():
         return file_name, None, False
     async with semaphore:
+        size = wallpaper.get("file_size")
+        size_text = f" ({size / 1024 / 1024:.1f} MB)" if isinstance(size, int) else ""
+        # Print before the request so a slow download does not look like a hang.
+        print(f"downloading: {file_name}{size_text}", flush=True)
         try:
             await client.download_wallpaper(wallpaper, output_dir)
         except WallhavenAPIError as exc:
@@ -169,7 +184,7 @@ async def download_wallpapers(
                 print(f"failed: {file_name}: {error}", flush=True)
             elif wrote:
                 downloaded += 1
-                print(file_name, flush=True)
+                print(f"downloaded: {file_name}", flush=True)
             else:
                 skipped += 1
 
@@ -191,10 +206,7 @@ def remove_stale_images(
         The number of deleted files.
     """
     # Windows file names are case-insensitive, so compare casefolded.
-    keep = {
-        wallpaper["path"].rsplit("/", 1)[-1].casefold()
-        for wallpaper in wallpapers
-    }
+    keep = {wallpaper["path"].rsplit("/", 1)[-1].casefold() for wallpaper in wallpapers}
     deleted = 0
     for entry in output_dir.iterdir():
         if not entry.is_file():
@@ -271,4 +283,9 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        # Ctrl+C: cancel in-flight downloads and exit without a traceback.
+        print("\ninterrupted, exiting.", flush=True)
+        raise SystemExit(130) from None
